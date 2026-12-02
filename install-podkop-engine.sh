@@ -153,9 +153,15 @@ main() {
     installed=$(sing-box version | sed -n 's/^sing-box version //p' | head -n1)
     [ "$installed" = "$expected" ] || die "После установки версия $installed вместо $expected. Копия: $backup"
     /etc/init.d/podkop restart || die "Не удалось перезапустить Podkop. Резервная копия: $backup"
-    sleep 2
-    /etc/init.d/sing-box running ||
-        die "sing-box не запустился. Проверьте logread -e sing-box. Резервная копия: $backup"
+    # procd starts Podkop asynchronously; it still has to generate the sing-box configuration.
+    say 'Ожидаем запуск sing-box (до 60 с)...'
+    attempts=0
+    until /etc/init.d/sing-box running >/dev/null 2>&1; do
+        [ "$attempts" -lt 30 ] ||
+            die "За 60 с запуск sing-box не подтвердился. Проверьте /etc/init.d/sing-box status и logread -e sing-box. Резервная копия: $backup"
+        sleep 2
+        attempts=$((attempts + 1))
+    done
     say "Готово: sing-box $installed; Podkop перезапущен."
     say 'Проверьте диагностику Podkop и открытие сайтов через прокси.'
 }
