@@ -316,8 +316,10 @@ check_apk_identity() {
 }
 
 save_previous_apk() {
-    local pkg="$1" version release_version api tag name meta="$tmpdir/previous-$1.json"
+    local pkg="$1" version release_version api tag name fetch_dir archive meta="$tmpdir/previous-$1.json"
     version=$(pkg_version "$pkg")
+    [ -n "$version" ] || die "Не определена установленная версия $pkg для отката."
+    say "Сохраняем для отката: $pkg $version"
     case "$pkg" in
         podkop|luci-app-podkop|luci-i18n-podkop-ru)
             # These packages come from GitHub, not the OpenWrt feeds used by apk fetch.
@@ -338,10 +340,15 @@ save_previous_apk() {
             wget -T 30 -O "$meta" "$api/releases/tags/v$version" || die "Не удалось получить прежний релиз $pkg."
             ;;
         *)
-            apk fetch --output "$backup/packages" "$pkg=$version" ||
-                die "Не удалось сохранить точную версию $pkg для отката. Обновление не начато."
-            [ -s "$backup/packages/$pkg-$version.apk" ] || die "apk fetch не сохранил установленную версию $pkg."
-            check_apk_identity "$backup/packages/$pkg-$version.apk" "$pkg" "$version"
+            # apk 3.0.5 mishandles non-recursive name=version queries; collect by name and select locally.
+            fetch_dir="$tmpdir/rollback-$pkg"
+            mkdir -p "$fetch_dir"
+            apk fetch --all-matches --output "$fetch_dir" "$pkg" ||
+                die "Не удалось скачать $pkg для отката. Обновление не начато."
+            archive="$fetch_dir/$pkg-$version.apk"
+            [ -s "$archive" ] || die "В репозитории нет установленной версии $pkg=$version для отката. Обновление не начато."
+            check_apk_identity "$archive" "$pkg" "$version"
+            cp -p "$archive" "$backup/packages/$pkg-$version.apk" || die "Не удалось сохранить резервный пакет $pkg."
             return ;;
     esac
     download_asset "$api" "$meta" "$name" "$backup/packages/$name"
@@ -469,7 +476,7 @@ main() {
     else die 'Не найден opkg или apk.'; fi
     arch=$(. /etc/openwrt_release; printf '%s' "${DISTRIB_ARCH:-}")
     if [ -z "$arch" ]; then
-        if [ "$manager" = opkg ]; then arch=$(opkg print-architecture | sort -nk3 | tail -n1 | awk '{print $2}')
+        if [ "$manager" = opkg ]; then arch=$(opkg print-architecture | awk '$1 == "arch" && $3 ~ /^[0-9]+$/ && $3 > priority {priority=$3; arch=$2} END {print arch}')
         else arch=$(apk --print-arch); fi
     fi
     case "$arch" in ''|*[!a-zA-Z0-9_-]*) die 'Не удалось определить архитектуру OpenWrt.' ;; esac
@@ -544,6 +551,8 @@ main() {
     done
     asset="${engine_package}_${ENGINE_VERSION}_openwrt_${arch}.$ext"
     download_asset "$ENGINE_API" "$tmpdir/engine.json" "$asset" "$tmpdir/packages/engine.$ext"
+    # apk fetch cannot find a rollback package without current repository indexes.
+    "$manager" update || die 'Не удалось обновить списки пакетов. Основное обновление не начато.'
     backup=$(mktemp -d /root/podkop-upgrade-backup.XXXXXX)
     save_backup
     write_rollback
@@ -551,8 +560,7 @@ main() {
     printf 'OpenWrt=%s\narch=%s\nmanager=%s\nold_podkop=%s\nnew_podkop=%s\nold_engine=%s\nnew_engine=%s\n' \
         "$release" "$arch" "$manager" "$version" "$PODKOP_VERSION" "$old_engine" "$ENGINE_VERSION" > "$backup/versions.txt"
     say "Резервная копия (содержит секреты): $backup"
-    # Install/download dependencies while the old DNS/proxy is still available.
-    "$manager" update || die 'Не удалось обновить списки пакетов. Основное обновление не начато.'
+    # Install dependencies while the old DNS/proxy is still available.
     if [ "$manager" = opkg ]; then
         opkg install curl jq kmod-nft-tproxy coreutils-base64 bind-dig luci-base || die 'Не удалось подготовить зависимости.'
     else
