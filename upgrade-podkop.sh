@@ -266,8 +266,10 @@ pkg_version() {
     if [ "$manager" = opkg ]; then
         opkg status "$1" 2>/dev/null | awk '/^Version: / {v=$2} /^Status:.* installed$/ {ok=1} END {if(ok) print v}'
     else
-        apk info -e "$1" >/dev/null 2>&1 || return 0
-        apk info -v "$1" 2>/dev/null | sed -n "s/^$1-//p" | head -n1
+        # -v alone prints descriptions; --exists queries only installed providers.
+        # Match the actual package name, not a provider such as sing-box-tiny.
+        apk info --exists --verbose "$1" 2>/dev/null |
+            sed -n "s/^$1-\([0-9v][^[:space:]]*\)$/\1/p" | head -n1
     fi
 }
 
@@ -303,16 +305,30 @@ snapshot_ipk() {
     tar -tzf "$backup/packages/$pkg.ipk" >/dev/null || die "Повреждён резервный пакет $pkg."
 }
 
+check_apk_identity() {
+    local file="$1" pkg="$2" expected="$3" actual_name actual_version
+    apk adbdump --format json "$file" > "$tmpdir/apk-identity.json" ||
+        die "Не удалось прочитать внутренние метаданные APK $pkg."
+    actual_name=$(jsonfilter -i "$tmpdir/apk-identity.json" -e '@.info.name') || die 'Некорректное имя в APK.'
+    actual_version=$(jsonfilter -i "$tmpdir/apk-identity.json" -e '@.info.version') || die 'Некорректная версия в APK.'
+    [ "$actual_name" = "$pkg" ] && [ "$actual_version" = "$expected" ] ||
+        die "Резервный APK $pkg не совпадает с установленной версией $expected. Обновление не начато."
+}
+
 save_previous_apk() {
-    local pkg="$1" version api tag name meta="$tmpdir/previous-$1.json"
+    local pkg="$1" version release_version api tag name meta="$tmpdir/previous-$1.json"
     version=$(pkg_version "$pkg")
     case "$pkg" in
         podkop|luci-app-podkop|luci-i18n-podkop-ru)
             # These packages come from GitHub, not the OpenWrt feeds used by apk fetch.
             api=$PODKOP_API
-            tag=$(printf '%s\n' "$version" | sed -n 's/^v*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*$/\1/p')
+            release_version=$version
+            # LuCI translations have timestamp versions; release assets are renamed to the Podkop tag.
+            [ "$pkg" != luci-i18n-podkop-ru ] || release_version=$(pkg_version podkop)
+            tag=$(printf '%s\n' "$release_version" | sed -n 's/^v*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*$/\1/p')
             [ -n "$tag" ] || die "Неизвестная версия $pkg для отката."
             name="$pkg-$version.apk"
+            [ "$pkg" != luci-i18n-podkop-ru ] || name="$pkg-$tag.apk"
             wget -T 30 -O "$meta" "$api/releases/tags/$tag" ||
                 wget -T 30 -O "$meta" "$api/releases/tags/v$tag" || die "Не удалось получить прежний релиз $pkg."
             ;;
@@ -325,9 +341,11 @@ save_previous_apk() {
             apk fetch --output "$backup/packages" "$pkg=$version" ||
                 die "Не удалось сохранить точную версию $pkg для отката. Обновление не начато."
             [ -s "$backup/packages/$pkg-$version.apk" ] || die "apk fetch не сохранил установленную версию $pkg."
+            check_apk_identity "$backup/packages/$pkg-$version.apk" "$pkg" "$version"
             return ;;
     esac
     download_asset "$api" "$meta" "$name" "$backup/packages/$name"
+    check_apk_identity "$backup/packages/$name" "$pkg" "$version"
 }
 
 backup_reference() {
