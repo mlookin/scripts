@@ -459,7 +459,7 @@ main() {
     [ "$#" -le 1 ] || die 'Слишком много аргументов.'
     [ "$(id -u)" = 0 ] || die 'Запустите от root на роутере.'
     [ -r /etc/openwrt_release ] && [ -x /etc/init.d/podkop ] || die 'Нужен OpenWrt с установленным Podkop.'
-    for pkg in uci wget jsonfilter sha256sum tar mktemp sort cmp df nslookup timeout sing-box; do
+    for pkg in uci wget jsonfilter sha256sum tar mktemp sort cmp df nslookup sing-box; do
         command -v "$pkg" >/dev/null 2>&1 || die "Не найдена команда $pkg."
     done
     release=$(. /etc/openwrt_release; printf '%s' "$DISTRIB_RELEASE")
@@ -590,8 +590,8 @@ main() {
     wait_running || die 'За 90 секунд запуск sing-box не подтвердился.'
     config_path=$(uci -q get podkop.settings.config_path)
     sing-box check -c "$config_path" > "$backup/config-check.log" 2>&1 || die 'Сгенерированный JSON не прошёл sing-box check.'
-    # Test the router's resolver as well as a running process; upstream proxy availability is separate.
-    timeout 15 nslookup openwrt.org > "$backup/dns-check.log" 2>&1 || die 'DNS роутера после обновления не отвечает.'
+    # OpenWrt may omit the timeout applet; use the resolver directly.
+    nslookup openwrt.org > "$backup/dns-check.log" 2>&1 || die 'DNS роутера после обновления не отвечает.'
     printf 'enabled_verified\n' > "$backup/status"
     changed=0
     say "Готово: Podkop $PODKOP_VERSION + $ENGINE_EXPECTED. Настройки перенесены. Резерв: $backup"
