@@ -287,15 +287,48 @@ pkg_version() {
     fi
 }
 
+check_tmp_space() {
+    local additional="$1" free_kb ram_kb
+    free_kb=$(df -Pk /tmp | awk 'END {print $4}')
+    ram_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+    case "$free_kb:$ram_kb" in *[!0-9:]*|:*|*:) die 'Не удалось определить свободное место /tmp или доступную RAM.' ;; esac
+    [ "$free_kb" -ge "$((additional + 2048))" ] || die "Недостаточно места в /tmp: свободно $free_kb КиБ, нужно ещё $((additional + 2048)) КиБ."
+    [ "$ram_kb" -ge "$((additional + 32768))" ] || die "Недостаточно RAM: доступно $ram_kb КиБ, нужно $((additional + 32768)) КиБ с запасом."
+}
+
+check_install_space() {
+    local file size total=0 needed free_kb
+    for file in "$tmpdir"/packages/*; do
+        if [ "$manager" = opkg ]; then
+            tar -xOzf "$file" ./control.tar.gz > "$tmpdir/size-control.tar.gz" || die 'Не удалось прочитать размер IPK.'
+            size=$(tar -xOzf "$tmpdir/size-control.tar.gz" ./control | awk '/^Installed-Size: / {print $2}')
+        else
+            apk adbdump --format json "$file" > "$tmpdir/size-apk.json" || die 'Не удалось прочитать размер APK.'
+            size=$(jsonfilter -i "$tmpdir/size-apk.json" -e '@.info["installed-size"]') || die 'В APK нет installed-size.'
+        fi
+        case "$size" in ''|*[!0-9]*) die 'Некорректный распакованный размер пакета.' ;; esac
+        [ "$size" -gt 0 ] || die 'Пустой распакованный размер пакета.'
+        total=$((total + size))
+    done
+    # Keep the full unpacked set plus 1 MiB; do not assume removing ROM files frees flash.
+    needed=$(((total + 1023) / 1024 + 1024))
+    free_kb=$(df -Pk /root | awk 'END {print $4}')
+    case "$free_kb" in ''|*[!0-9]*) die 'Не удалось определить свободное место flash.' ;; esac
+    say "Flash: свободно $free_kb КиБ; для новых пакетов с запасом нужно $needed КиБ. Резерв хранится в /tmp."
+    [ "$free_kb" -ge "$needed" ] || die 'Во flash не хватает места для новых пакетов; старый Podkop ещё не остановлен.'
+    check_tmp_space 4096
+}
+
 download_asset() {
-    local api="$1" meta="$2" name="$3" output="$4" url digest checksum
+    local api="$1" meta="$2" name="$3" output="$4" url digest checksum size
     url=$(jsonfilter -i "$meta" -e "@.assets[@.name='$name'].url") || die 'Некорректные метаданные GitHub.'
     case "$url" in "$api"/releases/assets/*) ;; *) die "В релизе нет подходящего пакета $name." ;; esac
     digest=$(jsonfilter -i "$meta" -e "@.assets[@.name='$name'].digest") || die 'Не удалось прочитать digest.'
     checksum=${digest#sha256:}
     [ "$checksum" != "$digest" ] && printf '%s\n' "$checksum" | grep -Eq '^[0-9a-f]{64}$' || die "Нет SHA256 для $name."
-    # --check validates release metadata without downloading or installing packages.
-    [ "${5:-0}" != 1 ] || return 0
+    size=$(jsonfilter -i "$meta" -e "@.assets[@.name='$name'].size") || die 'Не удалось прочитать размер загрузки.'
+    case "$size" in ''|*[!0-9]*) die "Нет корректного размера для $name." ;; esac
+    check_tmp_space "$(((size + 1023) / 1024))"
     wget -T 30 -O "$output" --header='Accept: application/octet-stream' "$url" || die "Не удалось скачать $name."
     printf '%s  %s\n' "$checksum" "$output" | sha256sum -c - || die "SHA256 не совпала: $name."
 }
@@ -320,7 +353,7 @@ check_opkg_dependents() {
 
 snapshot_ipk() {
     # Repack the *installed* files: old sing-box releases often no longer exist in feeds.
-    local pkg="$1" info=/usr/lib/opkg/info path suffix work="$tmpdir/repack-$1" expected actual_name actual_version
+    local pkg="$1" info=/usr/lib/opkg/info path suffix work="$tmpdir/repack-$1" expected actual_name actual_version compressed
     mkdir -p "$work/control"
     [ -s "$info/$pkg.control" ] && [ -s "$info/$pkg.list" ] || die "Нет файлов opkg для сохранения $pkg."
     for suffix in control conffiles preinst postinst prerm postrm; do
@@ -335,6 +368,9 @@ snapshot_ipk() {
             printf '%s\n' "${path#/}" >> "$work/files"
         fi
     done < "$info/$pkg.list"
+    # Measure compressed data without storing a second large copy in RAM.
+    compressed=$(tar -czf - -C / -T "$work/files" | wc -c)
+    check_tmp_space "$(((compressed + 1023) / 1024 * 2 + 1024))"
     tar -czf "$work/data.tar.gz" -C / -T "$work/files" || die "Не удалось сохранить файлы $pkg."
     tar -czf "$work/control.tar.gz" -C "$work/control" .
     printf '2.0\n' > "$work/debian-binary"
@@ -348,6 +384,7 @@ snapshot_ipk() {
     actual_version=$(awk '/^Version: / {print $2}' "$work/control.check")
     [ -n "$expected" ] && [ "$actual_name" = "$pkg" ] && [ "$actual_version" = "$expected" ] ||
         die "Резервный IPK $pkg не совпадает с установленной версией $expected. Обновление не начато."
+    rm -f "$work/data.tar.gz" "$work/control.check.tar.gz"
 }
 
 check_apk_identity() {
@@ -388,12 +425,14 @@ save_previous_apk() {
             # apk 3.0.5 mishandles non-recursive name=version queries; collect by name and select locally.
             fetch_dir="$tmpdir/rollback-$pkg"
             mkdir -p "$fetch_dir"
+            check_tmp_space 32768
             apk fetch --all-matches --output "$fetch_dir" "$pkg" ||
                 die "Не удалось скачать $pkg для отката. Обновление не начато."
             archive="$fetch_dir/$pkg-$version.apk"
             [ -s "$archive" ] || die "В репозитории нет установленной версии $pkg=$version для отката. Обновление не начато."
             check_apk_identity "$archive" "$pkg" "$version"
-            cp -p "$archive" "$backup/packages/$pkg-$version.apk" || die "Не удалось сохранить резервный пакет $pkg."
+            mv "$archive" "$backup/packages/$pkg-$version.apk" || die "Не удалось сохранить резервный пакет $pkg."
+            rm -f "$fetch_dir"/*.apk
             return ;;
     esac
     download_asset "$api" "$meta" "$name" "$backup/packages/$name"
@@ -431,6 +470,8 @@ save_backup() (
     config_get path settings config_path
     [ ! -f "$path" ] || backup_reference "$path"
     sort -u "$backup/references" > "$backup/files"
+    compressed=$(tar -czf - -C / -T "$backup/files" | wc -c)
+    check_tmp_space "$(((compressed + 1023) / 1024 + 1024))"
     tar -czf "$backup/configs.tar.gz" -C / -T "$backup/files"
     for pkg in $original_packages; do
         if [ "$manager" = opkg ]; then snapshot_ipk "$pkg"; else save_previous_apk "$pkg"; fi
@@ -577,10 +618,7 @@ main() {
         say 'Целевые версии уже установлены, формат настроек актуален. Изменения не нужны.'
         return
     fi
-    free_kb=$(df -Pk /root | awk 'END {print $4}')
-    [ "$free_kb" -ge 49152 ] || die 'Для обновления с резервом пакетов нужно не менее 48 МиБ свободного места во flash.'
-    free_kb=$(df -Pk /tmp | awk 'END {print $4}')
-    [ "$free_kb" -ge 98304 ] || die 'Нужно не менее 96 МиБ свободного места в /tmp.'
+    check_tmp_space 2048
     [ "$check" != 1 ] || check_jq
     wget -T 30 -O "$tmpdir/podkop.json" "$PODKOP_API/releases/tags/$PODKOP_VERSION" || die 'Не удалось получить релиз Podkop.'
     wget -T 30 -O "$tmpdir/engine.json" "$ENGINE_API/releases/tags/v$ENGINE_VERSION" || die 'Не удалось получить релиз engine.'
@@ -590,24 +628,26 @@ main() {
     for pkg in $targets; do
         asset=$(printf '%s\n' "$names" | grep -E "^${pkg}[-_]v?${PODKOP_VERSION}([-_].*)?\\.$ext$" || true)
         [ "$(printf '%s\n' "$asset" | wc -l)" = 1 ] && [ -n "$asset" ] || die "Не найден единственный пакет $pkg ($ext)."
-        download_asset "$PODKOP_API" "$tmpdir/podkop.json" "$asset" "$tmpdir/packages/$pkg.$ext" "$check"
+        download_asset "$PODKOP_API" "$tmpdir/podkop.json" "$asset" "$tmpdir/packages/$pkg.$ext"
     done
     asset="${engine_package}_${ENGINE_VERSION}_openwrt_${arch}.$ext"
-    download_asset "$ENGINE_API" "$tmpdir/engine.json" "$asset" "$tmpdir/packages/engine.$ext" "$check"
+    download_asset "$ENGINE_API" "$tmpdir/engine.json" "$asset" "$tmpdir/packages/engine.$ext"
+    check_install_space
     if [ "$check" = 1 ]; then
-        say "Проверены миграция, место, jq и наличие пакетов Podkop/$engine_package для $arch с SHA256 в метаданных GitHub."
-        say 'Пакеты, активные настройки и службы не изменены. Архивы не скачивались; будущий JSON sing-box и работу прокси эта проверка не подтверждает.'
+        say "Проверены миграция, jq, SHA256 архивов Podkop/$engine_package для $arch, flash и доступная RAM."
+        say 'Установленные пакеты, активные настройки и службы не изменены. Место под резерв ещё не проверено; будущий JSON sing-box и работу прокси эта проверка не подтверждает.'
         return
     fi
     # apk fetch cannot find a rollback package without current repository indexes.
     "$manager" update || die 'Не удалось обновить списки пакетов. Основное обновление не начато.'
-    backup=$(mktemp -d /root/podkop-upgrade-backup.XXXXXX)
+    backup=$(mktemp -d /tmp/podkop-upgrade-backup.XXXXXX)
     save_backup
     write_rollback
     printf 'prepared\n' > "$backup/status"
     printf 'OpenWrt=%s\narch=%s\nmanager=%s\nold_podkop=%s\nnew_podkop=%s\nold_engine=%s\nnew_engine=%s\n' \
         "$release" "$arch" "$manager" "$version" "$PODKOP_VERSION" "$old_engine" "$ENGINE_VERSION" > "$backup/versions.txt"
     say "Резервная копия (содержит секреты): $backup"
+    say 'Резерв в RAM: сохранится после скрипта, но исчезнет после перезагрузки. При проблемах не перезагружайте роутер до отката.'
     # Install dependencies while the old DNS/proxy is still available.
     if [ "$manager" = opkg ]; then
         opkg install curl jq kmod-nft-tproxy coreutils-base64 bind-dig luci-base || die 'Не удалось подготовить зависимости.'
@@ -615,6 +655,7 @@ main() {
         apk add curl jq kmod-nft-tproxy coreutils-base64 bind-dig luci-base || die 'Не удалось подготовить зависимости.'
     fi
     check_jq
+    check_install_space
     # Refuse concurrent LuCI edits made during the downloads.
     cmp -s /etc/config/podkop "$backup/podkop.before" && [ -z "$(uci changes podkop)" ] || die 'Конфиг изменился во время подготовки. Запустите обновление заново.'
     cmp -s /etc/config/dhcp "$backup/dhcp.before" || die 'Настройки DNS изменились во время подготовки. Запустите обновление заново.'
