@@ -7,6 +7,7 @@ umask 077
 PODKOP_VERSION=0.7.24
 ENGINE_VERSION=1.14.6-r30
 ENGINE_EXPECTED=1.14.6-pdk-r30
+JQ_REQUIRED_VERSION=1.7.1
 PODKOP_API=https://api.github.com/repos/itdoginfo/podkop
 ENGINE_API=https://api.github.com/repos/podkop-net/podkop-engine
 COMMUNITY_LISTS='russia_inside russia_outside ukraine_inside geoblock block porn news anime youtube hdrezka tiktok google_ai google_play hodca discord meta twitter cloudflare cloudfront digitalocean hetzner ovh telegram roblox'
@@ -52,7 +53,7 @@ community_item() {
 }
 
 migrate_section() {
-    local section="$1" type mode key enabled value listtype
+    local section="$1" type mode key enabled value listtype kind
     config_get type "$section" TYPE
     # Older 'second' used prefixed keys and cannot be translated by guessing.
     case "$type" in main|section) ;; *) die "Неизвестный старый тип секции $type ($section)." ;; esac
@@ -60,14 +61,27 @@ migrate_section() {
     case "$mode" in proxy|vpn|block) ;; *) die "Неизвестный mode в секции $section." ;; esac
     stage_uci set "podkop.$section=section"
     put "$section" connection_type "$mode"
-    for key in proxy_config_type proxy_string outbound_json interface urltest_proxy_links \
+    for key in proxy_config_type outbound_json interface urltest_proxy_links \
         domain_resolver_enabled domain_resolver_dns_type domain_resolver_dns_server; do
         copy_option "$section" "$key" "$section"
     done
+    copy_option "$section" proxy_string "$section"
+    config_get kind "$section" proxy_config_type url
+    if [ "$mode" = proxy ] && [ "$kind" = url ]; then
+        config_get value "$section" proxy_string
+        # Match the old backend's first non-comment line; keep the original in the backup.
+        value=$(printf '%s\n' "$value" | grep -v '^[[:space:]]*//' | head -n1)
+        put "$section" proxy_string "$value"
+    fi
     copy_option "$section" ss_uot "$section" enable_udp_over_tcp
-    config_get_bool enabled "$section" socks5 0
-    if [ "$enabled" = 1 ]; then
-        die 'Активный SOCKS старого Podkop требует ручного переноса порта и адреса слушания.'
+    # The supported old schemas enable the browser proxy on main:2080 only.
+    if [ "$section" = main ]; then
+        config_get_bool enabled main socks5 0
+        if [ "$enabled" = 1 ]; then
+            put main mixed_proxy_enabled 1
+            put main mixed_proxy_port 2080
+            put settings service_listen_address 0.0.0.0
+        fi
     fi
     config_get_bool enabled "$section" community_lists_enabled 0
     config_get_bool enabled "$section" domain_list_enabled "$enabled"
@@ -88,7 +102,7 @@ migrate_section() {
             config_get listtype "$section" custom_subnets_list_enabled "${listtype:-disabled}"
         fi
         case "$listtype" in
-            disable|disabled|'') listtype=disabled ;;
+            disable|disabled|0|'') listtype=disabled ;;
             dynamic|text) ;;
             *) die "Неизвестный тип списка $key в секции $section." ;;
         esac
@@ -280,13 +294,33 @@ download_asset() {
     digest=$(jsonfilter -i "$meta" -e "@.assets[@.name='$name'].digest") || die 'Не удалось прочитать digest.'
     checksum=${digest#sha256:}
     [ "$checksum" != "$digest" ] && printf '%s\n' "$checksum" | grep -Eq '^[0-9a-f]{64}$' || die "Нет SHA256 для $name."
+    # --check validates release metadata without downloading or installing packages.
+    [ "${5:-0}" != 1 ] || return 0
     wget -T 30 -O "$output" --header='Accept: application/octet-stream' "$url" || die "Не удалось скачать $name."
     printf '%s  %s\n' "$checksum" "$output" | sha256sum -c - || die "SHA256 не совпала: $name."
 }
 
+check_jq() {
+    local version lowest
+    version=$(jq --version 2>/dev/null) || die "Для Podkop $PODKOP_VERSION нужен jq >= $JQ_REQUIRED_VERSION."
+    version=${version#jq-}
+    printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$' || die 'Не удалось определить версию jq.'
+    lowest=$(printf '%s\n%s\n' "$version" "$JQ_REQUIRED_VERSION" | sort -V | head -n1)
+    [ "$lowest" = "$JQ_REQUIRED_VERSION" ] || die "Установлен jq $version; для Podkop $PODKOP_VERSION нужен >= $JQ_REQUIRED_VERSION."
+    say "jq $version: подходит."
+}
+
+check_opkg_dependents() {
+    local dependents
+    opkg whatdepends "$old_engine" > "$tmpdir/engine-dependents" || die 'Не удалось проверить зависимости движка.'
+    grep -qx 'What depends on root set' "$tmpdir/engine-dependents" || die 'Не распознан вывод opkg whatdepends.'
+    dependents=$(awk '$3 == "depends" && $4 == "on" && $1 !~ /^(podkop|luci-app-podkop|luci-i18n-podkop-ru)$/ {print $1}' "$tmpdir/engine-dependents")
+    [ -z "$dependents" ] || die "Движок также используют пакеты: $dependents. Требуется ручная проверка их совместимости."
+}
+
 snapshot_ipk() {
     # Repack the *installed* files: old sing-box releases often no longer exist in feeds.
-    local pkg="$1" info=/usr/lib/opkg/info path suffix work="$tmpdir/repack-$1"
+    local pkg="$1" info=/usr/lib/opkg/info path suffix work="$tmpdir/repack-$1" expected actual_name actual_version
     mkdir -p "$work/control"
     [ -s "$info/$pkg.control" ] && [ -s "$info/$pkg.list" ] || die "Нет файлов opkg для сохранения $pkg."
     for suffix in control conffiles preinst postinst prerm postrm; do
@@ -296,13 +330,24 @@ snapshot_ipk() {
     while IFS= read -r path; do
         case "$path" in /*) ;; *) die "Некорректный путь в списке $pkg." ;; esac
         case "$path" in *'/../'*|*/..|*'/./'*) die "Небезопасный путь в списке $pkg." ;; esac
-        if [ -L "$path" ] || [ -f "$path" ]; then printf '%s\n' "${path#/}" >> "$work/files"; fi
+        # Include empty directories without recursively saving unrelated files in shared directories.
+        if [ -L "$path" ] || [ -f "$path" ] || { [ -d "$path" ] && [ -z "$(ls -A "$path")" ]; }; then
+            printf '%s\n' "${path#/}" >> "$work/files"
+        fi
     done < "$info/$pkg.list"
     tar -czf "$work/data.tar.gz" -C / -T "$work/files" || die "Не удалось сохранить файлы $pkg."
     tar -czf "$work/control.tar.gz" -C "$work/control" .
     printf '2.0\n' > "$work/debian-binary"
     tar -czf "$backup/packages/$pkg.ipk" -C "$work" ./debian-binary ./control.tar.gz ./data.tar.gz
     tar -tzf "$backup/packages/$pkg.ipk" >/dev/null || die "Повреждён резервный пакет $pkg."
+    tar -tzf "$work/data.tar.gz" >/dev/null || die "Повреждены сохранённые файлы $pkg."
+    tar -xOzf "$backup/packages/$pkg.ipk" ./control.tar.gz > "$work/control.check.tar.gz"
+    tar -xOzf "$work/control.check.tar.gz" ./control > "$work/control.check"
+    expected=$(pkg_version "$pkg")
+    actual_name=$(awk '/^Package: / {print $2}' "$work/control.check")
+    actual_version=$(awk '/^Version: / {print $2}' "$work/control.check")
+    [ -n "$expected" ] && [ "$actual_name" = "$pkg" ] && [ "$actual_version" = "$expected" ] ||
+        die "Резервный IPK $pkg не совпадает с установленной версией $expected. Обновление не начато."
 }
 
 check_apk_identity() {
@@ -507,7 +552,7 @@ main() {
     for pkg in sing-box sing-box-tiny podkop-engine podkop-engine-full; do
         info=$(pkg_version "$pkg")
         if [ -n "$info" ]; then
-            [ -z "$old_engine" ] || die 'Обнаружено несколько пакетов движка. Требуется ручная проверка.'
+            [ -z "$old_engine" ] || die "Обнаружено несколько пакетов движка: $old_engine и $pkg. Требуется ручная проверка; автоматически не удаляю."
             old_engine=$pkg
             [ "$pkg" != podkop-engine-full ] || engine_package=podkop-engine-full
         fi
@@ -525,11 +570,8 @@ main() {
         latest=$(printf '%s\n%s\n' "$info" "$ENGINE_VERSION" | sort -V | tail -n1)
         [ "$latest" = "$ENGINE_VERSION" ] || die 'Установлен более новый engine; понижение запрещено.'
     fi
-    if [ "$check" = 1 ]; then
-        say 'Проверка завершена. Пакеты, активные настройки и службы не изменены; загрузка релизов не проверялась.'
-        return
-    fi
-    if [ "$normalized" = "$PODKOP_VERSION" ] &&
+    [ "$manager" != opkg ] || check_opkg_dependents
+    if [ "$check" = 0 ] && [ "$normalized" = "$PODKOP_VERSION" ] &&
         [ "$(sing-box version | sed -n 's/^sing-box version //p' | head -n1)" = "$ENGINE_EXPECTED" ] &&
         cmp -s /etc/config/podkop "$tmpdir/config/podkop"; then
         say 'Целевые версии уже установлены, формат настроек актуален. Изменения не нужны.'
@@ -539,6 +581,7 @@ main() {
     [ "$free_kb" -ge 49152 ] || die 'Для обновления с резервом пакетов нужно не менее 48 МиБ свободного места во flash.'
     free_kb=$(df -Pk /tmp | awk 'END {print $4}')
     [ "$free_kb" -ge 98304 ] || die 'Нужно не менее 96 МиБ свободного места в /tmp.'
+    [ "$check" != 1 ] || check_jq
     wget -T 30 -O "$tmpdir/podkop.json" "$PODKOP_API/releases/tags/$PODKOP_VERSION" || die 'Не удалось получить релиз Podkop.'
     wget -T 30 -O "$tmpdir/engine.json" "$ENGINE_API/releases/tags/v$ENGINE_VERSION" || die 'Не удалось получить релиз engine.'
     names=$(jsonfilter -i "$tmpdir/podkop.json" -e '@.assets[*].name') || die 'Некорректные метаданные Podkop.'
@@ -547,10 +590,15 @@ main() {
     for pkg in $targets; do
         asset=$(printf '%s\n' "$names" | grep -E "^${pkg}[-_]v?${PODKOP_VERSION}([-_].*)?\\.$ext$" || true)
         [ "$(printf '%s\n' "$asset" | wc -l)" = 1 ] && [ -n "$asset" ] || die "Не найден единственный пакет $pkg ($ext)."
-        download_asset "$PODKOP_API" "$tmpdir/podkop.json" "$asset" "$tmpdir/packages/$pkg.$ext"
+        download_asset "$PODKOP_API" "$tmpdir/podkop.json" "$asset" "$tmpdir/packages/$pkg.$ext" "$check"
     done
     asset="${engine_package}_${ENGINE_VERSION}_openwrt_${arch}.$ext"
-    download_asset "$ENGINE_API" "$tmpdir/engine.json" "$asset" "$tmpdir/packages/engine.$ext"
+    download_asset "$ENGINE_API" "$tmpdir/engine.json" "$asset" "$tmpdir/packages/engine.$ext" "$check"
+    if [ "$check" = 1 ]; then
+        say "Проверены миграция, место, jq и наличие пакетов Podkop/$engine_package для $arch с SHA256 в метаданных GitHub."
+        say 'Пакеты, активные настройки и службы не изменены. Архивы не скачивались; будущий JSON sing-box и работу прокси эта проверка не подтверждает.'
+        return
+    fi
     # apk fetch cannot find a rollback package without current repository indexes.
     "$manager" update || die 'Не удалось обновить списки пакетов. Основное обновление не начато.'
     backup=$(mktemp -d /root/podkop-upgrade-backup.XXXXXX)
@@ -566,6 +614,7 @@ main() {
     else
         apk add curl jq kmod-nft-tproxy coreutils-base64 bind-dig luci-base || die 'Не удалось подготовить зависимости.'
     fi
+    check_jq
     # Refuse concurrent LuCI edits made during the downloads.
     cmp -s /etc/config/podkop "$backup/podkop.before" && [ -z "$(uci changes podkop)" ] || die 'Конфиг изменился во время подготовки. Запустите обновление заново.'
     cmp -s /etc/config/dhcp "$backup/dhcp.before" || die 'Настройки DNS изменились во время подготовки. Запустите обновление заново.'
